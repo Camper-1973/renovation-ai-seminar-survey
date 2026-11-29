@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     outputs:
+      bundle_hash: ${{ steps.digest.outputs.hash }}
       source_sha: ${{ steps.source.outputs.sha }}
     steps:
       - name: Checkout seminar source
@@ -52,12 +53,14 @@ jobs:
 
       - name: Check exact payload syntax and pure regressions
         run: node seminar/ci/verify.cjs deploy
-      - uses: actions/upload-artifact@v4
-        with:
-          name: validated-payload
-          path: deploy
-          retention-days: 7
-          if-no-files-found: error
+      - name: Record tested file digest
+        id: digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          hash="$(cd deploy && sha256sum -- * | sha256sum | cut -d' ' -f1)"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
   preview:
     outputs:
       version: ${{ steps.verified.outputs.version }}
@@ -66,10 +69,21 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: validated-payload
-          path: deploy
+          ref: ${{ needs.test.outputs.source_sha }}
+          path: seminar
+      - name: Restore and verify the tested files
+        shell: bash
+        env:
+          EXPECTED: ${{ needs.test.outputs.bundle_hash }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          mkdir deploy
+          git -C seminar archive HEAD -- 'appsscript.json' 'Code.gs' 'Index.html' 'Dashboard.html' | tar -x -C deploy
+          actual="$(cd deploy && sha256sum -- * | sha256sum | cut -d' ' -f1)"
+          test "$actual" = "$EXPECTED"
 
       - name: Configure clasp for production Apps Script
         shell: bash
@@ -112,10 +126,21 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: validated-payload
-          path: deploy
+          ref: ${{ needs.test.outputs.source_sha }}
+          path: seminar
+      - name: Restore and verify the tested files
+        shell: bash
+        env:
+          EXPECTED: ${{ needs.test.outputs.bundle_hash }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          mkdir deploy
+          git -C seminar archive HEAD -- 'appsscript.json' 'Code.gs' 'Index.html' 'Dashboard.html' | tar -x -C deploy
+          actual="$(cd deploy && sha256sum -- * | sha256sum | cut -d' ' -f1)"
+          test "$actual" = "$EXPECTED"
 
       - name: Configure clasp for production Apps Script
         shell: bash
