@@ -1,0 +1,108 @@
+name: Actions artifact retention
+
+on:
+  schedule:
+    - cron: '23 18 * * *'
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Delete eligible artifacts (uncheck for an inventory only)
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      apply:
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - '.github/workflows/artifact-storage.yml'
+
+permissions: {}
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      actions: write
+    steps:
+      - name: Inventory, prune, and verify Actions artifacts
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          APPLY: ${{ github.event_name == 'schedule' || inputs.apply == true }}
+        with:
+          retries: 3
+          script: |
+            const {owner, repo} = context.repo;
+            const api = github.rest.actions;
+            const day = 24 * 60 * 60 * 1000;
+            const target = 64 * 1024 * 1024;
+            const diagnostic = new Set(['portal-screenshots', 'slobo-dm-test-output', 'secretary-responsive-screenshots', 'secretary-comparison-output']);
+            const now = Date.now();
+            const fork = context.payload.pull_request && context.payload.pull_request.head.repo?.full_name !== owner + '/' + repo;
+            const apply = process.env.APPLY === 'true' && !fork;
+            async function inventory() {
+              const rows = await github.paginate(api.listArtifactsForRepo, {owner, repo, per_page: 100});
+              return [...new Map(rows.filter(a => !a.expired).map(a => [a.id, a])).values()];
+            }
+            function bytes(rows) {
+              return rows.reduce((total, a) => total + a.size_in_bytes, 0);
+            }
+            const before = (await inventory()).sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id - b.id);
+            const newest = new Map(before.map(a => [a.name, a.id]));
+            const considered = new Set(), deleted = new Set(), eligible = new Set();
+            let remaining = bytes(before), active = 0, unavailable = 0, alreadyGone = 0;
+            async function consider(a) {
+              if (considered.has(a.id)) return;
+              considered.add(a.id);
+              const runId = a.workflow_run?.id;
+              if (!runId || runId === context.runId || a.name === 'github-pages') return;
+              let run;
+              try {
+                ({data: run} = await api.getWorkflowRun({owner, repo, run_id: runId}));
+              } catch (error) {
+                if (error.status !== 404) throw error;
+                unavailable++;
+                return;
+              }
+              if (run.status !== 'completed') { active++; return; }
+              eligible.add(a.id);
+              if (apply) {
+                try {
+                  await api.deleteArtifact({owner, repo, artifact_id: a.id});
+                  deleted.add(a.id);
+                  await new Promise(resolve => setTimeout(resolve, 1000));
+                } catch (error) {
+                  if (error.status !== 404) throw error;
+                  alreadyGone++;
+                }
+              }
+              remaining -= a.size_in_bytes;
+            }
+            for (const a of before) {
+              const days = diagnostic.has(a.name) ? 3 : 7;
+              if (now - Date.parse(a.created_at) >= days * day) await consider(a);
+            }
+            for (const a of before) {
+              if (remaining <= target) break;
+              if (diagnostic.has(a.name) && a.id !== newest.get(a.name) &&
+                  now - Date.parse(a.created_at) >= day / 24) await consider(a);
+            }
+            const byName = new Map();
+            for (const a of before) {
+              const bucket = byName.get(a.name) || {count: 0, bytes: 0, eligible: 0};
+              bucket.count++;
+              bucket.bytes += a.size_in_bytes;
+              if (eligible.has(a.id)) bucket.eligible++;
+              byName.set(a.name, bucket);
+            }
+            for (const [name, stats] of byName) core.info(JSON.stringify({name, ...stats}));
+            const after = apply && eligible.size ? await inventory() : before;
+            if (after.some(a => deleted.has(a.id))) throw Error('Deleted artifacts still present on readback');
+            const stats = {mode: apply ? 'apply' : 'audit', before: before.length, beforeBytes: bytes(before),
+              eligible: eligible.size, deleted: deleted.size, deletedBytes: bytes(before.filter(a => deleted.has(a.id))),
+              active, unavailable, alreadyGone, after: after.length, afterBytes: bytes(after)};
+            core.info('ARTIFACT_RETENTION ' + JSON.stringify(stats));
+            await core.summary.addHeading('Actions artifact retention').addCodeBlock(JSON.stringify(stats, null, 2), 'json').write();
+            if (apply && stats.afterBytes > target) core.warning('Remaining artifacts exceed the 64 MiB target. Recent and in-use results may still occupy space.');
