@@ -3,6 +3,7 @@ name: Strict test Preview Release - renovation-ai-seminar-survey
 on:
   push:
     branches: [main]
+    paths-ignore: ['AGENTS.md', 'CHANGELOG.md', 'README.md', 'SYSTEM_SPEC.md', 'SYSTEM_STATUS.md', '.github/workflows/artifact-storage.yml']
   workflow_dispatch:
   workflow_call:
 
